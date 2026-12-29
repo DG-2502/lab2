@@ -1,10 +1,47 @@
 """One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
 import json
 import os
+import queue
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+PEERS = [peer for peer in os.environ["PEERS"].split(",") if peer]  # e.g. ["node-b:8000", "node-c:8000"]
+
+lock = threading.Lock()
+lamport = 0
+messages = []
+seen = set()
+outgoing = {peer: queue.Queue() for peer in PEERS}
+
+
+def deliver(peer, pending):
+    while True:
+        message = pending.get()
+        data = json.dumps(message).encode()
+        request = urllib.request.Request(
+            f"http://{peer}/_deliver",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        while True:
+            try:
+                with urllib.request.urlopen(request, timeout=1) as response:
+                    if 200 <= response.status < 300:
+                        break
+            except (OSError, urllib.error.URLError, TimeoutError):
+                pass
+            time.sleep(0.2)
+        pending.task_done()
+
+
+for peer, pending in outgoing.items():
+    threading.Thread(target=deliver, args=(peer, pending), daemon=True).start()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -22,10 +59,41 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            with lock:
+                return self.reply(200, {"messages": list(messages)})
+        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        global lamport
+        if self.path == "/say":
+            body = self.body()
+            if not isinstance(body.get("text"), str):
+                return self.reply(400, {"error": "text must be a string"})
+            with lock:
+                lamport += 1
+                message = {
+                    "id": str(uuid.uuid4()),
+                    "text": body["text"],
+                    "from": NODE_ID,
+                    "lamport": lamport,
+                }
+                seen.add(message["id"])
+                messages.append({key: message[key] for key in ("text", "from", "lamport")})
+            for pending in outgoing.values():
+                pending.put(message)
+            return self.reply(200, {})
+        if self.path == "/_deliver":
+            message = self.body()
+            if not all(key in message for key in ("id", "text", "from", "lamport")):
+                return self.reply(400, {"error": "invalid message"})
+            with lock:
+                if message["id"] not in seen:
+                    seen.add(message["id"])
+                    lamport = max(lamport, message["lamport"]) + 1
+                    messages.append({key: message[key] for key in ("text", "from", "lamport")})
+            return self.reply(200, {})
+        self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
