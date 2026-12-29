@@ -14,6 +14,7 @@ PEERS = [peer for peer in os.environ["PEERS"].split(",") if peer]  # e.g. ["node
 
 lock = threading.Lock()
 lamport = 0
+vector_clock = {NODE_ID: 0}
 messages = []
 seen = set()
 outgoing = {peer: queue.Queue() for peer in PEERS}
@@ -72,26 +73,31 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "text must be a string"})
             with lock:
                 lamport += 1
+                vector_clock[NODE_ID] += 1
                 message = {
                     "id": str(uuid.uuid4()),
                     "text": body["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
+                    "vc": dict(vector_clock),
                 }
                 seen.add(message["id"])
-                messages.append({key: message[key] for key in ("text", "from", "lamport")})
+                messages.append({key: message[key] for key in ("text", "from", "lamport", "vc")})
             for pending in outgoing.values():
                 pending.put(message)
             return self.reply(200, {})
         if self.path == "/_deliver":
             message = self.body()
-            if not all(key in message for key in ("id", "text", "from", "lamport")):
+            if not all(key in message for key in ("id", "text", "from", "lamport", "vc")) or not isinstance(message["vc"], dict):
                 return self.reply(400, {"error": "invalid message"})
             with lock:
                 if message["id"] not in seen:
                     seen.add(message["id"])
                     lamport = max(lamport, message["lamport"]) + 1
-                    messages.append({key: message[key] for key in ("text", "from", "lamport")})
+                    for node, count in message["vc"].items():
+                        vector_clock[node] = max(vector_clock.get(node, 0), count)
+                    vector_clock[NODE_ID] += 1
+                    messages.append({key: message[key] for key in ("text", "from", "lamport", "vc")})
             return self.reply(200, {})
         self.reply(404, {"error": "not implemented"})
 
