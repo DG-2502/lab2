@@ -17,6 +17,8 @@ lamport = 0
 vector_clock = {NODE_ID: 0}
 messages = []
 seen = set()
+shown = {}
+waiting = []
 outgoing = {peer: queue.Queue() for peer in PEERS}
 
 
@@ -43,6 +45,29 @@ def deliver(peer, pending):
 
 for peer, pending in outgoing.items():
     threading.Thread(target=deliver, args=(peer, pending), daemon=True).start()
+
+
+def can_show(message):
+    return all(shown.get(node, 0) >= count for node, count in message["seen"].items())
+
+
+def show(message):
+    messages.append({key: message[key] for key in ("text", "from", "lamport", "vc")})
+    shown[message["from"]] = shown.get(message["from"], 0) + 1
+
+
+def show_waiting():
+    global lamport
+    while True:
+        message = next((m for m in waiting if can_show(m)), None)
+        if message is None:
+            return
+        waiting.remove(message)
+        lamport = max(lamport, message["lamport"]) + 1
+        for node, count in message["vc"].items():
+            vector_clock[node] = max(vector_clock.get(node, 0), count)
+        vector_clock[NODE_ID] += 1
+        show(message)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -80,24 +105,22 @@ class Handler(BaseHTTPRequestHandler):
                     "from": NODE_ID,
                     "lamport": lamport,
                     "vc": dict(vector_clock),
+                    "seen": dict(shown),
                 }
                 seen.add(message["id"])
-                messages.append({key: message[key] for key in ("text", "from", "lamport", "vc")})
+                show(message)
             for pending in outgoing.values():
                 pending.put(message)
             return self.reply(200, {})
         if self.path == "/_deliver":
             message = self.body()
-            if not all(key in message for key in ("id", "text", "from", "lamport", "vc")) or not isinstance(message["vc"], dict):
+            if not all(key in message for key in ("id", "text", "from", "lamport", "vc", "seen")) or not isinstance(message["vc"], dict):
                 return self.reply(400, {"error": "invalid message"})
             with lock:
                 if message["id"] not in seen:
                     seen.add(message["id"])
-                    lamport = max(lamport, message["lamport"]) + 1
-                    for node, count in message["vc"].items():
-                        vector_clock[node] = max(vector_clock.get(node, 0), count)
-                    vector_clock[NODE_ID] += 1
-                    messages.append({key: message[key] for key in ("text", "from", "lamport", "vc")})
+                    waiting.append(message)
+                    show_waiting()
             return self.reply(200, {})
         self.reply(404, {"error": "not implemented"})
 
