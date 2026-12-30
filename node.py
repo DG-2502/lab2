@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = [peer for peer in os.environ["PEERS"].split(",") if peer]  # e.g. ["node-b:8000", "node-c:8000"]
@@ -19,15 +20,17 @@ messages = []
 seen = set()
 shown = {}
 waiting = []
+store = {}
+used = {}
 outgoing = {peer: queue.Queue() for peer in PEERS}
 
 
 def deliver(peer, pending):
     while True:
-        message = pending.get()
+        path, message = pending.get()
         data = json.dumps(message).encode()
         request = urllib.request.Request(
-            f"http://{peer}/_deliver",
+            f"http://{peer}{path}",
             data=data,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -70,6 +73,17 @@ def show_waiting():
         show(message)
 
 
+def covers(x, y):
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def add_version(key, new):
+    versions = store.get(key, [])
+    if any(covers(version["vc"], new["vc"]) for version in versions):
+        return
+    store[key] = [version for version in versions if not covers(new["vc"], version["vc"])] + [new]
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -88,7 +102,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 return self.reply(200, {"messages": list(messages)})
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = store.get(unquote(self.path[len("/kv/"):]), [])
+            return self.reply(200, {"versions": versions})
+        self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
         global lamport
@@ -110,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
                 seen.add(message["id"])
                 show(message)
             for pending in outgoing.values():
-                pending.put(message)
+                pending.put(("/_deliver", message))
             return self.reply(200, {})
         if self.path == "/_deliver":
             message = self.body()
@@ -122,10 +140,28 @@ class Handler(BaseHTTPRequestHandler):
                     waiting.append(message)
                     show_waiting()
             return self.reply(200, {})
+        if self.path == "/_replicate":
+            message = self.body()
+            with lock:
+                add_version(message["key"], message["version"])
+            return self.reply(200, {})
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            key = unquote(self.path[len("/kv/"):])
+            body = self.body()
+            context = body.get("context") or {}
+            if "value" not in body or not isinstance(context, dict):
+                return self.reply(400, {"error": "value and context are required"})
+            with lock:
+                used[key] = max(used.get(key, 0), context.get(NODE_ID, 0)) + 1
+                version = {"value": body["value"], "vc": {**context, NODE_ID: used[key]}}
+                add_version(key, version)
+                for pending in outgoing.values():
+                    pending.put(("/_replicate", {"key": key, "version": version}))
+            return self.reply(200, {})
+        self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
         pass
